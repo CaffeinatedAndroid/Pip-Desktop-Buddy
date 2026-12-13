@@ -10,8 +10,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.text.format.DateFormat;
+import android.text.InputType;
 import android.view.WindowInsets;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -30,6 +32,7 @@ public final class MainActivity extends Activity {
     private static final int SYNC = 0;
     private static final int SET = 2;
     private static final int CLEAR = 4;
+    private static final int WIFI = 8;
     private static final ZoneId BRISBANE = ZoneId.of("Australia/Brisbane");
     private static final Locale AUSTRALIA = Locale.forLanguageTag("en-AU");
     private static final DateTimeFormatter ALARM_TEXT =
@@ -42,6 +45,8 @@ public final class MainActivity extends Activity {
     private TextView status;
     private TextView reading;
     private TextView alarm;
+    private EditText wifiSsid;
+    private EditText wifiPassword;
     private Button[] buttons;
     private RobotLink link;
     private int sequence = (int) (System.nanoTime() % 253) & 0xff;
@@ -49,6 +54,8 @@ public final class MainActivity extends Activity {
     private int selectedHour;
     private int selectedMinute;
 
+    // ===== 01. Pip app screen: Wi-Fi setup, clock sync, and alarms =====
+    // Create the scrollable Pip screen and wire its buttons to actions.
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
 
@@ -71,6 +78,27 @@ public final class MainActivity extends Activity {
         content.addView(text("Brisbane time and weather", 16, 0xffa7c5bf));
         TextView help = text("Hold both of Pip’s touch pads for two seconds before sending.", 15, 0xffdcebea);
         add(content, help, 22);
+
+        // Keep Wi-Fi provisioning separate from the existing manual sync controls.
+        LinearLayout wifiCard = card();
+        wifiCard.addView(text("Pip Wi-Fi setup", 21, 0xffedf7f4));
+        wifiSsid = new EditText(this);
+        wifiSsid.setSingleLine(true);
+        wifiSsid.setHint("Wi-Fi network name (SSID)");
+        wifiSsid.setTextColor(0xffedf7f4);
+        wifiSsid.setHintTextColor(0xffa7c5bf);
+        add(wifiCard, wifiSsid, 8);
+        wifiPassword = new EditText(this);
+        wifiPassword.setSingleLine(true);
+        wifiPassword.setHint("Wi-Fi password (blank for open network)");
+        wifiPassword.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        wifiPassword.setTextColor(0xffedf7f4);
+        wifiPassword.setHintTextColor(0xffa7c5bf);
+        add(wifiCard, wifiPassword, 4);
+        Button configureWifi = action("Connect Pip to Wi-Fi", false);
+        add(wifiCard, configureWifi, 8);
+        configureWifi.setOnClickListener(v -> withPermission(WIFI));
+        add(content, wifiCard, 18);
 
         LinearLayout clockCard = card();
         reading = text("Time and weather ready to sync", 18, 0xffedf7f4);
@@ -96,10 +124,13 @@ public final class MainActivity extends Activity {
         status = text("Ready", 15, 0xff9ce4cb);
         status.setAccessibilityLiveRegion(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(content, status, 18);
-        buttons = new Button[]{sync, set, clear};
+        // Disable every action during a BLE/network operation to avoid overlapping writes.
+        buttons = new Button[]{configureWifi, sync, set, clear};
         setContentView(scroll);
     }
 
+    // ===== 02. Alarm selection and Nearby Devices permission =====
+    // Choose a Brisbane wall-clock time; sending it converts it to a Unix deadline.
     private void pickAlarm() {
         ZonedDateTime now = ZonedDateTime.now(BRISBANE).plusMinutes(5);
         new TimePickerDialog(this, (view, hour, minute) -> {
@@ -109,6 +140,7 @@ public final class MainActivity extends Activity {
         }, now.getHour(), now.getMinute(), DateFormat.is24HourFormat(this)).show();
     }
 
+    // Android 12+ requires both scan and connect permissions for this BLE flow.
     private boolean hasNearbyPermission() {
         for (String permission : NEARBY) {
             if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
@@ -118,6 +150,7 @@ public final class MainActivity extends Activity {
         return true;
     }
 
+    // Resume the requested app action only after BLE permissions are granted.
     private void withPermission(int action) {
         if (hasNearbyPermission()) {
             send(action);
@@ -127,6 +160,7 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // Re-check permission state instead of relying only on the callback result array.
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
         if (requestCode != NEARBY_REQUEST) return;
@@ -137,16 +171,24 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // ===== 03. Manual network time/weather sync and alarm packet =====
+    // Fetch network data off the UI thread and package the selected sync/alarm command.
     private void send(int action) {
+        if (action == WIFI) {
+            sendWifiCredentials();
+            return;
+        }
         for (Button button : buttons) button.setEnabled(false);
         status.setText(action == SYNC ? "Fetching time and weather…" : "Getting the current time…");
         network.execute(() -> {
             NetworkSnapshot snapshot = NetworkSnapshot.fetch(action == SYNC);
             runOnUiThread(() -> {
                 if (isDestroyed() || isFinishing()) return;
+                // Advance the fetched time sample to now after the network request completed.
                 long epoch = snapshot.epochSeconds();
                 ZonedDateTime now = Instant.ofEpochSecond(epoch).atZone(BRISBANE);
                 long alarmEpoch = 0;
+                // The alarm is a one-shot occurrence; roll to tomorrow if today has passed.
                 if (action == SET) {
                     ZonedDateTime chosen = now.withHour(selectedHour).withMinute(selectedMinute)
                             .withSecond(0).withNano(0);
@@ -159,13 +201,14 @@ public final class MainActivity extends Activity {
                     reading.setText(ALARM_TEXT.format(now) + " AEST\n" + degrees);
                 }
                 final long deadline = alarmEpoch;
+                // Flag bits tell Pip which optional weather/alarm fields to apply.
                 byte flags = (byte) (action | (snapshot.tempTenths == null ? 0 : 1));
                 sequence = sequence % 255 + 1;
                 byte[] data = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
                         .put((byte) 1).put(flags).putInt((int) epoch)
                         .putShort(snapshot.tempTenths == null ? 0 : snapshot.tempTenths)
                         .putInt((int) deadline).put((byte) sequence).array();
-                link = new RobotLink(MainActivity.this, data, snapshot::epochSeconds, new RobotLink.Listener() {
+                link = new RobotLink(MainActivity.this, data, snapshot::epochSeconds, false, new RobotLink.Listener() {
                     @Override public void progress(String message) {
                         status.setText(message);
                     }
@@ -193,6 +236,37 @@ public final class MainActivity extends Activity {
         });
     }
 
+    // Wi-Fi credentials are sent only after the robot's physical-touch BLE window opens.
+    // ===== 04. Validate and send Wi-Fi details to Pip =====
+    // Encode the user-entered SSID/password for the touch-open BLE provisioning write.
+    private void sendWifiCredentials() {
+        byte[] ssid = wifiSsid.getText().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] password = wifiPassword.getText().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (ssid.length == 0 || ssid.length > 32 || password.length > 63 ||
+                (password.length != 0 && password.length < 8)) {
+            status.setText("Enter an SSID up to 32 bytes and a password of 8–63 bytes (or blank for open Wi-Fi).");
+            return;
+        }
+        sequence = sequence % 255 + 1;
+        // UTF-8 byte lengths, not Java character counts, are sent to the ESP32.
+        byte[] packet = ByteBuffer.allocate(4 + ssid.length + password.length)
+                .put((byte) 1).put((byte) ssid.length).put((byte) password.length)
+                .put(ssid).put(password).put((byte) sequence).array();
+        for (Button button : buttons) button.setEnabled(false);
+        status.setText("Connecting to Pip to send Wi-Fi details…");
+        link = new RobotLink(MainActivity.this, packet, null, true, new RobotLink.Listener() {
+            @Override public void progress(String message) { status.setText(message); }
+            @Override public void completed(String error) {
+                link = null;
+                for (Button button : buttons) button.setEnabled(true);
+                status.setText(error != null ? error : "Wi-Fi saved on Pip. It is connecting and will sync NTP when online.");
+            }
+        });
+        link.start();
+    }
+
+    // ===== 05. Alarm display, activity cleanup, and layout helpers =====
+    // Show the app-side copy of the last alarm request; the robot owns the live alarm.
     private void showStoredAlarm() {
         long time = getPreferences(MODE_PRIVATE).getLong("alarm", 0);
         if (time == 0) {
@@ -204,12 +278,14 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // Cancel pending Bluetooth and network work when Android destroys this screen.
     @Override protected void onDestroy() {
         if (link != null) link.cancel();
         network.shutdownNow();
         super.onDestroy();
     }
 
+    // Small view helpers keep the programmatic layout definitions compact.
     private TextView text(String message, int size, int color) {
         TextView view = new TextView(this);
         view.setText(message);

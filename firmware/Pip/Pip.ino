@@ -12,10 +12,11 @@
 #include "WeatherRootCA.h"
 #include "PhoneSync.h"
 
+// ===== 01. Pip board pins, servo axes, timing, and behavior tables =====
 constexpr int TRIG_PIN = 9;  // Shares the BOOT button and its pull-up.
 constexpr int ECHO_PIN = 10;  // 3.3 V echo; shares the onboard RGB LED data line.
 constexpr int BASE_SERVO_PIN = 3;
-constexpr int TOUCH_LED_PIN = 8;  // Active low so the boot strap stays high at reset.
+constexpr int TOUCH_LED_PIN = 8;  // Active-low touch LED; brightness duty is inverted.
 constexpr int SDA_PIN = 4;
 constexpr int SCL_PIN = 5;
 constexpr int HEAD_SERVO_PIN = 1;
@@ -26,11 +27,16 @@ constexpr int SERVO_PWM_HZ = 50;
 constexpr int SERVO_PWM_BITS = 14;
 constexpr int HEAD_TEST_OFFSETS_US[] = {-300, 300, 0};
 constexpr int BODY_SERVO_PIN = 0;  // Forward/back tilt.
-constexpr int LED_PIN = 7;
+constexpr int LED_PIN = 7;  // Active-high clock/touch LED; on means 100% brightness.
 constexpr int LEFT_TOUCH_PIN = 6;  // Head touch.
 constexpr int RIGHT_TOUCH_PIN = 2;  // Base touch sensor; GPIO2 is a boot strap.
 constexpr int BUZZER_PIN = 20;
 constexpr int BUZZER_PWM_BITS = 10;
+// analogWrite uses an 8-bit PWM value: 255 is full output on the active-high LED.
+constexpr int LED_PWM_MAX = 255;
+constexpr int TOUCH_LED_MIN_PERCENT = 5;
+constexpr int TOUCH_LED_MAX_PERCENT = 15;
+constexpr uint32_t TOUCH_LED_RAMP_MS = 500;  // One half of the 5%-to-15%-to-5% breathing cycle.
 constexpr int WIDTH = 128;
 constexpr int HEIGHT = 64;
 constexpr int WAKE_DISTANCE_MM = 300;
@@ -43,6 +49,7 @@ constexpr int IDLE_HEAD_SWING_US = 225;
 
 enum class Expression { Sleeping, Neutral, Smile, Uwu };
 
+// One idle animation phase: end time, head/eye offsets, eye height, expression.
 struct IdlePose {
   uint32_t untilMs;
   int headOffsetUs;
@@ -60,6 +67,7 @@ constexpr IdlePose IDLE_POSES[] = {
 };
 enum class Gesture { None, Dance, Happy };
 
+// One gesture frame: time boundary, three servo offsets, face details.
 struct GesturePose {
   uint16_t untilMs;
   int16_t baseUs;
@@ -70,6 +78,7 @@ struct GesturePose {
   Expression expression;
 };
 
+// Runtime state for a servo axis that is attached only during movement.
 struct GestureAxis {
   int pin;
   int homeUs = SERVO_NEUTRAL_US;
@@ -80,6 +89,7 @@ struct GestureAxis {
 
 enum class SweepResult { Holding, Reached, Complete, ReadbackFailed };
 
+// State machine for stepping through diagnostic positions without delays.
 struct ServoSweep {
   int stage = -1;
   bool settled = false;
@@ -91,6 +101,7 @@ struct ServoSweep {
 };
 
 // Offsets from each axis's neutral pulse. Both routines end at neutral.
+// Each row holds the time boundary and offsets for one non-blocking dance pose.
 constexpr GesturePose DANCE_POSES[] = {
     {500,    0,   0,    0,  0, 23, Expression::Smile},
     {1330, -90,  65,  115,  3, 18, Expression::Smile},
@@ -100,6 +111,7 @@ constexpr GesturePose DANCE_POSES[] = {
     {5000,   0,   0,    0,  0, 23, Expression::Smile},
 };
 
+// The shorter happy routine uses the same pose timeline as the dance.
 constexpr GesturePose HAPPY_POSES[] = {
     {400,    0,   0,   0,  0, 23, Expression::Smile},
     {1010,   0,  55, -65, -2, 23, Expression::Uwu},
@@ -108,7 +120,8 @@ constexpr GesturePose HAPPY_POSES[] = {
 };
 
 constexpr char WIFI_SETUP_HELP[] =
-    "USB commands: SSID <network>, PASS <password>, FORGET, PHONESYNC, BASEHOME, BODYHOME.";
+    "Wi-Fi: use Pip app with both touch pads held, or USB SSID <network>, PASS <password>. USB also supports FORGET, PHONESYNC, BASEHOME, BODYHOME.";
+// Brisbane uses fixed AEST (UTC+10), with no daylight-saving change.
 constexpr char NTP_SERVER[] = "au.pool.ntp.org";
 constexpr char TIME_ZONE[] = "AEST-10";
 constexpr char WEATHER_URL[] =
@@ -116,6 +129,7 @@ constexpr char WEATHER_URL[] =
     "?latitude=-27.47&longitude=153.03&current=temperature_2m"
     "&temperature_unit=celsius&forecast_days=1";
 
+// Debounce state for one digital touch sensor.
 struct TouchInput {
   int pin;
   bool sampled = false;
@@ -123,20 +137,25 @@ struct TouchInput {
   uint32_t changedAt = 0;
 };
 
+// Stored byte layout also used by the BLE Wi-Fi provisioning queue.
 struct WifiConfig {
   char ssid[33];
   char password[65];
 };
 
+// Worker cadence: refresh valid readings every 10 minutes, retry failures after 1 minute.
 constexpr uint32_t WEATHER_REFRESH_MS = 10 * 60 * 1000;
 constexpr uint32_t WEATHER_RETRY_MS = 60 * 1000;
+// These flags are read by both the main loop and the background weather task.
 std::atomic<bool> clockSynced{false};
 std::atomic<bool> ntpSynced{false};
 QueueHandle_t weatherResults = nullptr;
 uint8_t oled = 0;
 uint8_t frame[WIDTH * HEIGHT / 8];
+// NAN means no valid reading has arrived yet.
 float temperature = NAN;
 uint32_t weatherReceivedAt = 0;
+// Shared robot state consumed by the screen, head, sound, and gestures.
 bool awake = false;
 uint32_t awakeSince = 0;
 uint32_t idleSince = 0;
@@ -148,7 +167,12 @@ Gesture gesture = Gesture::None;
 uint32_t gestureStartedAt = 0;
 uint32_t presenceSoundStartedAt = 0;
 uint16_t presenceSoundHz = 0;
+// True while either debounced pad is held; used by both LED outputs.
+bool touchLedsActive = false;
+uint32_t touchLedStartedAt = 0;
 
+// ===== 02. Proximity wake and idle state =====
+// Mark the robot active and optionally queue a short proximity/touch chirp.
 void wakeRobot(uint32_t now, const char *reason, bool chirp = true) {
   lastPresenceAt = now;
   if (!awake) {
@@ -215,15 +239,19 @@ const IdlePose &idlePoseAt(uint32_t now) {
   return IDLE_POSES[LAST_POSE];
 }
 
+// ===== 03. Servo PWM, gesture choreography, homing, and motion =====
+// Convert a pulse width in microseconds to the ESP32 LEDC duty count.
 uint32_t servoDuty(int pulseUs) {
   constexpr int PERIOD_US = 1000000 / SERVO_PWM_HZ;
   return ((1 << SERVO_PWM_BITS) * pulseUs + PERIOD_US / 2) / PERIOD_US;
 }
 
+// Send one calibrated servo pulse using the shared 50 Hz PWM frequency.
 bool setServoPulse(int pin, int pulseUs) {
   return ledcWrite(pin, servoDuty(pulseUs));
 }
 
+// Move in small pulse increments so multi-axis gestures do not jump suddenly.
 bool moveServoTowards(int pin, int target, int maxStep, int &currentUs) {
   if (target == currentUs) {
     return true;
@@ -242,6 +270,7 @@ void idleServoPin(int pin) {
 }
 
 // Call after the servo has reached its target and a PWM period has elapsed.
+// Check PWM readback after the servo reaches a test point, then hold before advancing.
 SweepResult settleSweep(ServoSweep &sweep, int pin, int target, int count,
                        uint32_t holdMs, uint32_t now) {
   if (!sweep.settled) {
@@ -261,6 +290,7 @@ SweepResult settleSweep(ServoSweep &sweep, int pin, int target, int count,
   return SweepResult::Holding;
 }
 
+// Detach PWM and leave the pin low so an idle servo is not driven continuously.
 void stopHead() {
   if (headPwmReady) {
     ledcDetach(HEAD_SERVO_PIN);
@@ -270,6 +300,7 @@ void stopHead() {
   idleServoPin(HEAD_SERVO_PIN);
 }
 
+// Attach the head servo and place it at the calibrated forward position.
 bool startHead() {
   if (headPwmReady) {
     return true;
@@ -285,6 +316,7 @@ bool startHead() {
   return headPwmReady;
 }
 
+// Begin the three-point head servo pulse/readback diagnostic.
 void startHeadTest() {
   if (!headSweep.active()) {
     headSweep.start();
@@ -294,6 +326,7 @@ void startHeadTest() {
 
 GestureAxis danceBase{BASE_SERVO_PIN, BASE_HOME_US};
 GestureAxis gestureBody{BODY_SERVO_PIN};
+// Release temporary base/body PWM after a gesture or homing step completes.
 void releaseGestureAxis(GestureAxis &axis) {
   if (axis.attached) {
     ledcDetach(axis.pin);
@@ -302,6 +335,7 @@ void releaseGestureAxis(GestureAxis &axis) {
   }
 }
 
+// Attach an axis only when needed and ease it toward home plus pose offset.
 bool stepGestureAxis(GestureAxis &axis, int offset) {
   if (!axis.attached) {
     if (!offset) {
@@ -316,6 +350,7 @@ bool stepGestureAxis(GestureAxis &axis, int offset) {
   return moveServoTowards(axis.pin, axis.homeUs + offset, 7, axis.pulseUs);
 }
 
+// Stop both gesture axes and choose whether the clock panel follows the animation.
 void stopGesture(uint32_t now, bool completed) {
   const Gesture previous = gesture;
   if (previous == Gesture::None) {
@@ -335,6 +370,7 @@ void stopGesture(uint32_t now, bool completed) {
   Serial.println(completed ? "Animation: complete" : "Animation: stopped");
 }
 
+// Ignore gestures during alarm/servo diagnostics; otherwise start a named routine.
 void startGesture(Gesture next, uint32_t now) {
   if (!headPwmReady || gesture != Gesture::None || headSweep.active() ||
       danceBase.attached || gestureBody.attached || PhoneSync::alarmShowing) {
@@ -347,6 +383,7 @@ void startGesture(Gesture next, uint32_t now) {
                                          : "Animation: happy started");
 }
 
+// Drive an axis to its configured home pulse for a one-second verification.
 void homeAxis(GestureAxis &axis, uint32_t now) {
   stopGesture(now, false);
   if (!axis.attached) {
@@ -361,6 +398,7 @@ void homeAxis(GestureAxis &axis, uint32_t now) {
   axis.homeStartedAt = now;
 }
 
+// Verify a homing PWM command, then release that servo output.
 void updateAxisHome(GestureAxis &axis, uint32_t now) {
   if (!axis.attached || now - axis.homeStartedAt < 1000) {
     return;
@@ -376,6 +414,7 @@ void updateAxisHome(GestureAxis &axis, uint32_t now) {
   }
 }
 
+// Select the current pose by elapsed time and advance servo motion every 20 ms.
 const GesturePose *updateGesture(uint32_t now) {
   static uint32_t lastStep = 0;
   static const GesturePose *lastPose = nullptr;
@@ -419,6 +458,7 @@ const GesturePose *updateGesture(uint32_t now) {
   return pose;
 }
 
+// Select alarm, gesture, or proximity tones without blocking the display loop.
 void updateBuzzer(uint32_t now) {
   // MIDI note numbers for an original monophonic alarm melody. Zero is a rest.
   constexpr uint8_t ALARM_NOTES[] = {96, 100, 103, 100, 101, 103, 105, 0, 0, 0};
@@ -487,6 +527,7 @@ void updateBuzzer(uint32_t now) {
   }
 }
 
+// Give diagnostics and active gestures priority over idle head motion.
 void updateHead(uint32_t now, const IdlePose &idlePose, const GesturePose *pose) {
   if (!headPwmReady) {
     return;
@@ -545,6 +586,8 @@ void updateHead(uint32_t now, const IdlePose &idlePose, const GesturePose *pose)
   }
 }
 
+// ===== 04. Touch debounce, BLE-window gesture, and user actions =====
+// Debounce one touch pad and return true only on a stable press edge.
 bool touchStarted(TouchInput &input, uint32_t now) {
   constexpr uint32_t DEBOUNCE_MS = 30;
   const bool sample = digitalRead(input.pin) == HIGH;
@@ -559,12 +602,19 @@ bool touchStarted(TouchInput &input, uint32_t now) {
   return input.pressed;
 }
 
+// Return a smooth triangular brightness ramp from 5% to 15% and back.
+uint8_t touchLedBrightnessPercent(uint32_t elapsedMs) {
+  const uint32_t cycleMs = TOUCH_LED_RAMP_MS * 2;
+  const uint32_t phaseMs = elapsedMs % cycleMs;
+  const uint32_t rampMs = phaseMs <= TOUCH_LED_RAMP_MS ? phaseMs : cycleMs - phaseMs;
+  return TOUCH_LED_MIN_PERCENT +
+         (TOUCH_LED_MAX_PERCENT - TOUCH_LED_MIN_PERCENT) * rampMs / TOUCH_LED_RAMP_MS;
+}
+
+// A single release starts an animation; holding both pads opens BLE and suppresses gestures.
 void updateTouches(uint32_t now) {
-  constexpr uint32_t TOUCH_LED_MS = 250;
   static TouchInput left{LEFT_TOUCH_PIN};
   static TouchInput right{RIGHT_TOUCH_PIN};
-  static uint32_t lastTapAt = 0;
-  static bool ledOn = false;
 
   // Let the pads establish their reference level before accepting touches.
   if (now < 750) {
@@ -576,6 +626,16 @@ void updateTouches(uint32_t now) {
   const bool rightTap = touchStarted(right, now);
   const bool leftReleased = leftWasPressed && !left.pressed;
   const bool rightReleased = rightWasPressed && !right.pressed;
+
+  // Start the touch LED ramp at its dimmest point whenever either pad is pressed.
+  const bool padHeld = left.pressed || right.pressed;
+  if (padHeld != touchLedsActive) {
+    touchLedsActive = padHeld;
+    if (touchLedsActive) {
+      touchLedStartedAt = now;
+    }
+  }
+
   static bool bothHeld = false;
   static bool opened = false;
   static bool suppressGesture = false;
@@ -605,16 +665,19 @@ void updateTouches(uint32_t now) {
     suppressGesture = false;
   }
   if (leftTap || rightTap) {
-    lastTapAt = now;
-    ledOn = true;
-    Serial.printf("Touch LED GPIO%d: pulse\n", TOUCH_LED_PIN);
+    Serial.printf("Touch LEDs: GPIO%d at 100%%; GPIO%d breathing 5-15%%\n",
+                  LED_PIN, TOUCH_LED_PIN);
   }
-  if (ledOn && now - lastTapAt >= TOUCH_LED_MS) {
-    ledOn = false;
-  }
-  digitalWrite(TOUCH_LED_PIN, ledOn ? LOW : HIGH);
+
+  // GPIO8 sinks current, so invert PWM duty to get the requested LED brightness.
+  const uint8_t brightnessPercent = touchLedsActive
+      ? touchLedBrightnessPercent(now - touchLedStartedAt) : 0;
+  const int ledOnDuty = (brightnessPercent * LED_PWM_MAX + 50) / 100;
+  analogWrite(TOUCH_LED_PIN, LED_PWM_MAX - ledOnDuty);
 }
 
+// ===== 05. OLED transport, framebuffer, font, and drawing primitives =====
+// Send command or display bytes to the selected I2C OLED address.
 bool oledWrite(uint8_t control, const uint8_t *bytes, size_t length) {
   Wire.beginTransmission(oled);
   Wire.write(control);
@@ -622,6 +685,7 @@ bool oledWrite(uint8_t control, const uint8_t *bytes, size_t length) {
   return Wire.endTransmission() == 0;
 }
 
+// Probe the common OLED addresses, then initialize the display controller.
 void initDisplay() {
   for (uint8_t address : {0x3C, 0x3D}) {
     Wire.beginTransmission(address);
@@ -643,6 +707,7 @@ void initDisplay() {
   }
 }
 
+// Set the OLED write window and send the framebuffer in small I2C chunks.
 bool showFrame() {
   const uint8_t window[] = {0x21, 0, WIDTH - 1, 0x22, 0, HEIGHT / 8 - 1};
   if (!oledWrite(0x00, window, sizeof(window))) {
@@ -656,12 +721,14 @@ bool showFrame() {
   return true;
 }
 
+// Set one in-bounds monochrome framebuffer pixel.
 void pixel(int x, int y) {
   if (x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT) {
     frame[x + WIDTH * (y / 8)] |= 1 << (y % 8);
   }
 }
 
+// Draw an elliptical eye; the caller controls height for blinks.
 void eye(int centerX, int centerY, int rx, int ry) {
   const int rx2 = rx * rx;
   const int ry2 = ry * ry;
@@ -688,6 +755,7 @@ constexpr uint8_t FONT[][5] = {
 };
 static_assert(sizeof(FONT) / sizeof(FONT[0]) == sizeof(GLYPHS) - 1);
 
+// Render characters from the small built-in 5-column font.
 void drawText(int x, int y, const char *text, int scale) {
   for (; *text; ++text, x += 4 * scale) {
     const char letter = (*text >= 'a' && *text <= 'z') ? *text - 'a' + 'A' : *text;
@@ -710,11 +778,14 @@ void drawText(int x, int y, const char *text, int scale) {
   }
 }
 
+// Measure text width, then draw it centered in the 128-pixel display.
 void drawCentered(int y, const char *text, int scale) {
   const int width = (static_cast<int>(strlen(text)) * 4 - 1) * scale;
   drawText((WIDTH - width) / 2, y, text, scale);
 }
 
+// ===== 06. Wi-Fi persistence and USB serial setup/diagnostics =====
+// Read the saved SSID/password pair from ESP32 Preferences.
 bool loadWifi(WifiConfig &config) {
   Preferences prefs;
   if (!prefs.begin("robot-wifi", true)) {
@@ -725,11 +796,13 @@ bool loadWifi(WifiConfig &config) {
   return found && config.ssid[0];
 }
 
+// Start station-mode Wi-Fi using the saved credentials.
 void connectWifi(const WifiConfig &config) {
   WiFi.begin(config.ssid, config.password);
   Serial.println("Wi-Fi: connecting");
 }
 
+// Handle one newline-terminated USB command; credentials are stored outside BLE.
 void processCommand(const char *line) {
   static WifiConfig pending{};
   if (strncmp(line, "SSID ", 5) == 0) {
@@ -780,6 +853,7 @@ void processCommand(const char *line) {
   }
 }
 
+// Assemble serial input safely, discard overlong lines, and dispatch complete commands.
 void readSerial() {
   static char line[80];
   static size_t used = 0;
@@ -806,6 +880,8 @@ void readSerial() {
   }
 }
 
+// ===== 07. HTTPS Open-Meteo worker and ESP32 NTP callback =====
+// Request current Brisbane temperature over certificate-validated HTTPS.
 bool fetchWeather(float &result) {
   NetworkClientSecure client;
   client.setCACert(WEATHER_ROOT_CA);
@@ -842,6 +918,7 @@ bool fetchWeather(float &result) {
 }
 
 // Keep the HTTPS request off the display loop so the eyes keep blinking.
+// FreeRTOS worker: wait for Wi-Fi and valid time, then fetch and queue weather.
 void weatherTask(void *) {
   uint32_t waitMs = 0;
   uint32_t lastAttempt = 0;
@@ -861,11 +938,14 @@ void weatherTask(void *) {
   }
 }
 
+// NTP callback marks the system clock valid for the display and weather worker.
 void onTimeSync(struct timeval *) {
   ntpSynced.store(true);
   clockSynced.store(true);
 }
 
+// ===== 08. Face, clock/weather panel, and screen transitions =====
+// Draw a small parabolic curve used for mouths and stylized expressions.
 void drawCurve(int centerX, int centerY, int halfWidth, int depth) {
   const int halfWidthSquared = halfWidth * halfWidth;
   for (int x = -halfWidth; x <= halfWidth; ++x) {
@@ -876,6 +956,7 @@ void drawCurve(int centerX, int centerY, int halfWidth, int depth) {
   }
 }
 
+// Combine eyes, curves, and expression choice into the Pip face.
 void drawFace(int top, int eyeHeight, int eyeOffset, Expression expression) {
   if (expression == Expression::Uwu) {
     drawCurve(17, top + 33, 11, -9);
@@ -889,6 +970,7 @@ void drawFace(int top, int eyeHeight, int eyeOffset, Expression expression) {
   }
 }
 
+// Compose the clock, date/status, and temperature rows for one screen frame.
 void drawWeatherPage(int top, const char *timeText, const char *status,
                      const char *weather) {
   drawCentered(top + 9, timeText, 3);
@@ -896,6 +978,7 @@ void drawWeatherPage(int top, const char *timeText, const char *status,
   drawCentered(top + 45, weather, 2);
 }
 
+// Choose face/panel positions and redraw only when state changes or force is set.
 void updateDisplay(uint32_t now, const tm &local, bool ready, const IdlePose &idlePose, const GesturePose *pose, bool force) {
   constexpr uint32_t INFO_MS = 5000;
   constexpr uint32_t SCROLL_MS = 800;
@@ -1023,6 +1106,8 @@ void updateDisplay(uint32_t now, const tm &local, bool ready, const IdlePose &id
   strcpy(lastWeather, weather);
 }
 
+// ===== 09. Hardware and network service initialization =====
+// Arduino startup: initialize hardware and services before the cooperative loop begins.
 void setup() {
   pinMode(TRIG_PIN, OUTPUT_OPEN_DRAIN);  // Avoid driving against the BOOT button.
   digitalWrite(TRIG_PIN, LOW);
@@ -1032,7 +1117,8 @@ void setup() {
   idleServoPin(BODY_SERVO_PIN);
   pinMode(LED_PIN, OUTPUT);
   pinMode(TOUCH_LED_PIN, OUTPUT);
-  digitalWrite(TOUCH_LED_PIN, HIGH);
+  analogWrite(LED_PIN, 0);  // Active-high clock/touch LED starts off.
+  analogWrite(TOUCH_LED_PIN, LED_PWM_MAX);  // Active-low touch LED starts off.
   pinMode(LEFT_TOUCH_PIN, INPUT_PULLDOWN);
   pinMode(RIGHT_TOUCH_PIN, INPUT_PULLDOWN);
   pinMode(BUZZER_PIN, OUTPUT);
@@ -1076,7 +1162,10 @@ void setup() {
   }
 }
 
+// ===== 10. Main cooperative robot loop =====
+// Main loop: service short tasks frequently; long network work stays in weatherTask.
 void loop() {
+  // Log network transitions and start one NTP sync when Wi-Fi first connects.
   static bool previouslyConnected = false;
   static bool reportedNtp = false;
   static bool reportedPhone = false;
@@ -1092,11 +1181,13 @@ void loop() {
   }
   previouslyConnected = connected;
 
+  // Keep a single millisecond snapshot so all state machines advance consistently.
   const uint32_t now = millis();
   PhoneSync::service(now, ntpSynced.load(), clockSynced, temperature, weatherReceivedAt);
   updatePresence(now);
   updateTouches(now);
   const IdlePose &idlePose = idlePoseAt(now);
+  // Gestures return the pose for this frame; nullptr means use idle/reactive behavior.
   const GesturePose *pose = updateGesture(now);
   updateHead(now, idlePose, pose);
   updateBuzzer(now);
@@ -1105,6 +1196,7 @@ void loop() {
     Serial.printf("Weather: Brisbane %.1f C (Open-Meteo)\n", temperature);
   }
 
+  // Convert Unix time to Brisbane local time only after NTP or phone sync succeeds.
   tm local{};
   const bool ready = clockSynced.load();
   if (ready) {
@@ -1125,7 +1217,9 @@ void loop() {
     ledSecond = local.tm_sec;
     ledStartedAt = now;
   }
-  digitalWrite(LED_PIN, ready && now - ledStartedAt < 120);
+  // The clock tick stays at full brightness; any held pad also turns it fully on.
+  const bool clockTickOn = ready && now - ledStartedAt < 120;
+  analogWrite(LED_PIN, (clockTickOn || touchLedsActive) ? LED_PWM_MAX : 0);
   static bool alarmFrameShown = false;
   if (oled && PhoneSync::alarmShowing) {
     if (!alarmFrameShown) {

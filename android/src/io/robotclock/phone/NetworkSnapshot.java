@@ -19,12 +19,14 @@ final class NetworkSnapshot {
     private static final String WEATHER = "https://api.open-meteo.com/v1/forecast"
             + "?latitude=-27.47&longitude=153.03&current=temperature_2m"
             + "&temperature_unit=celsius&forecast_days=1";
+    // Difference between the NTP 1900 epoch and Unix 1970 epoch.
     private static final long NTP_EPOCH_SECONDS = 2208988800L;
     final long timeMillis;
     final long sampledAt;
     final boolean fromNtp;
     final Short tempTenths;
 
+    // Store the time sample plus monotonic sample instant to avoid later clock drift.
     private NetworkSnapshot(long timeMillis, long sampledAt, boolean fromNtp, Short temperature) {
         this.timeMillis = timeMillis;
         this.sampledAt = sampledAt;
@@ -32,8 +34,11 @@ final class NetworkSnapshot {
         tempTenths = temperature;
     }
 
+    // ===== 01. Fetch requested weather and select NTP/phone time =====
+    // Gather optional weather and use NTP when reachable, else Android system time.
     static NetworkSnapshot fetch(boolean includeWeather) {
         Short temperature = null;
+        // A weather failure is non-fatal: manual time sync can still proceed.
         if (includeWeather) {
             try {
                 temperature = fetchWeather();
@@ -50,10 +55,13 @@ final class NetworkSnapshot {
         }
     }
 
+    // Advance the captured time by elapsed realtime while Bluetooth connects.
     long epochSeconds() {
         return (timeMillis + SystemClock.elapsedRealtime() - sampledAt) / 1000;
     }
 
+    // ===== 02. Open-Meteo HTTPS request and response validation =====
+    // HTTPS GET with timeouts, bounded response size, and numeric range validation.
     private static Short fetchWeather() throws Exception {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(WEATHER).openConnection();
         connection.setConnectTimeout(4500);
@@ -82,6 +90,8 @@ final class NetworkSnapshot {
         }
     }
 
+    // ===== 03. NTP packet exchange and server response validation =====
+    // Exchange the 48-byte NTP message and validate the server reply before use.
     private static long[] fetchNtp() throws Exception {
         InetAddress host = InetAddress.getByName("au.pool.ntp.org");
         byte[] request = new byte[48];
@@ -98,6 +108,7 @@ final class NetworkSnapshot {
             DatagramPacket response = new DatagramPacket(reply, reply.length);
             socket.receive(response);
             long received = SystemClock.elapsedRealtime();
+            // NTP mode, leap indicator, and stratum reject malformed/unsynchronized replies.
             int mode = reply[0] & 7;
             int stratum = Byte.toUnsignedInt(reply[1]);
             if (response.getLength() < 48 || mode != 4 || (reply[0] & 0xc0) == 0xc0
@@ -115,6 +126,7 @@ final class NetworkSnapshot {
             if ((seconds & 0xffffffffL) == 0 && fraction == 0) {
                 throw new IllegalStateException("Missing NTP timestamp");
             }
+            // Estimate time at receive using the server transmit timestamp plus half RTT.
             long unixMs = (seconds - NTP_EPOCH_SECONDS) * 1000
                     + ((fraction * 1000) >>> 32) + (received - sent) / 2;
             return new long[]{unixMs, received};

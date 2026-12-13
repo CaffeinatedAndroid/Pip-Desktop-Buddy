@@ -31,6 +31,7 @@ final class RobotLink {
     private static final UUID SERVICE = UUID.fromString("9b07a601-ae5f-4d02-bdbf-64beaa128107");
     private static final UUID DATA = UUID.fromString("9b07a602-ae5f-4d02-bdbf-64beaa128107");
     private static final UUID STATUS = UUID.fromString("9b07a603-ae5f-4d02-bdbf-64beaa128107");
+    private static final UUID WIFI_CONFIG = UUID.fromString("9b07a604-ae5f-4d02-bdbf-64beaa128107");
 
     interface Listener {
         void progress(String status);
@@ -38,10 +39,13 @@ final class RobotLink {
     }
 
     private final Context context;
+    // Android BLE callbacks are marshalled onto the main looper before touching views.
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Listener listener;
     private final byte[] packet;
     private final LongSupplier clock;
+    private final boolean provisioningWifi;
+    private BluetoothGattCharacteristic writeCharacteristic;
     private BluetoothLeScanner scanner;
     private boolean scanning;
     private BluetoothGatt connection;
@@ -49,13 +53,16 @@ final class RobotLink {
     private boolean closed;
     private int statusAttempts;
 
-    RobotLink(Context context, byte[] packet, LongSupplier clock, Listener listener) {
+    // Carry either a manual packet or Wi-Fi packet through one BLE connection lifecycle.
+    RobotLink(Context context, byte[] packet, LongSupplier clock, boolean provisioningWifi, Listener listener) {
         this.context = context;
         this.packet = packet;
         this.clock = clock;
+        this.provisioningWifi = provisioningWifi;
         this.listener = listener;
     }
 
+    // ===== 01. Discover Pip during its short BLE advertising window =====
     void start() {
         try {
             BluetoothManager manager = context.getSystemService(BluetoothManager.class);
@@ -69,6 +76,7 @@ final class RobotLink {
                 finish("Bluetooth scanning is unavailable.");
                 return;
             }
+            // Filter by Pip service UUID so nearby BLE devices are ignored.
             ScanFilter filter = new ScanFilter.Builder().setServiceUuid(new ParcelUuid(SERVICE)).build();
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
@@ -83,7 +91,9 @@ final class RobotLink {
         }
     }
 
+    // ===== 02. Connect, negotiate MTU, and write manual or Wi-Fi data =====
     private final ScanCallback scan = new ScanCallback() {
+        // Stop scanning as soon as Pip is found, then connect to that device.
         @Override public void onScanResult(int callbackType, ScanResult result) {
             handler.post(() -> {
                 if (!scanning || closed) return;
@@ -100,6 +110,7 @@ final class RobotLink {
     };
 
     private final BluetoothGattCallback gatt = new BluetoothGattCallback() {
+        // Discover GATT characteristics after connect, and report disconnect/failure.
         @Override public void onConnectionStateChange(BluetoothGatt link, int status, int state) {
             handler.post(() -> {
                 if (closed || link != connection) return;
@@ -111,31 +122,61 @@ final class RobotLink {
             });
         }
 
+        // Select the Wi-Fi or manual data characteristic and send the packet.
         @Override public void onServicesDiscovered(BluetoothGatt link, int status) {
             handler.post(() -> {
                 if (closed || link != connection) return;
                 BluetoothGattService service = link.getService(SERVICE);
                 BluetoothGattCharacteristic data = service == null ? null : service.getCharacteristic(DATA);
+                BluetoothGattCharacteristic wifi = service == null ? null : service.getCharacteristic(WIFI_CONFIG);
                 statusCharacteristic = service == null ? null : service.getCharacteristic(STATUS);
-                if (status != BluetoothGatt.GATT_SUCCESS || data == null || statusCharacteristic == null) {
-                    finish("The robot needs the companion firmware.");
+                // Reuse the same connection/status flow but target the right write endpoint.
+                writeCharacteristic = provisioningWifi ? wifi : data;
+                if (status != BluetoothGatt.GATT_SUCCESS || writeCharacteristic == null || statusCharacteristic == null) {
+                    finish("Pip needs the matching companion firmware.");
                     return;
                 }
-                ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN).putInt(2, (int) clock.getAsLong());
-                listener.progress("Sending to the robot…");
-                boolean sent;
-                if (Build.VERSION.SDK_INT >= 33) {
-                    sent = link.writeCharacteristic(data, packet, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-                            == BluetoothStatusCodes.SUCCESS;
-                } else {
-                    data.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                    data.setValue(packet);
-                    sent = link.writeCharacteristic(data);
+                if (!provisioningWifi) {
+                    ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN).putInt(2, (int) clock.getAsLong());
                 }
-                if (!sent) finish("Could not send data to the robot.");
+                listener.progress(provisioningWifi ? "Sending Wi-Fi details to Pip…" : "Sending to Pip…");
+                if (packet.length > 20 && !link.requestMtu(128)) {
+                    finish("Could not prepare Bluetooth for Wi-Fi setup.");
+                    return;
+                }
+                if (packet.length > 20) return;
+                writePacket(link);
             });
         }
 
+        // Large Wi-Fi packets must fit inside the negotiated ATT payload.
+        @Override public void onMtuChanged(BluetoothGatt link, int mtu, int status) {
+            handler.post(() -> {
+                if (closed || link != connection) return;
+                if (status != BluetoothGatt.GATT_SUCCESS || mtu < packet.length + 3) {
+                    finish("Bluetooth could not send these Wi-Fi details in one transfer.");
+                } else {
+                    writePacket(link);
+                }
+            });
+        }
+
+        // Credential packets can exceed BLE's default 20-byte write payload.
+        // Android 13 added a value-taking write API; keep the legacy path for Android 12.
+        private void writePacket(BluetoothGatt link) {
+            boolean sent;
+            if (Build.VERSION.SDK_INT >= 33) {
+                sent = link.writeCharacteristic(writeCharacteristic, packet, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                        == BluetoothStatusCodes.SUCCESS;
+            } else {
+                writeCharacteristic.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                writeCharacteristic.setValue(packet);
+                sent = link.writeCharacteristic(writeCharacteristic);
+            }
+            if (!sent) finish("Could not send data to Pip.");
+        }
+
+        // After a successful write, poll the robot status characteristic.
         @Override public void onCharacteristicWrite(BluetoothGatt link,
                 BluetoothGattCharacteristic characteristic, int status) {
             handler.post(() -> {
@@ -159,26 +200,30 @@ final class RobotLink {
         }
     };
 
+    // ===== 03. Read Pip acknowledgment and report success/failure =====
+    // Match the response to this request ID and translate result codes for the UI.
     private void handleStatus(BluetoothGatt link, byte[] value, int status) {
         handler.post(() -> {
             if (closed || link != connection) return;
+            // The ID prevents a delayed response from being mistaken for this request.
             if (status != BluetoothGatt.GATT_SUCCESS || value == null || value.length != 2) {
                 finish("Could not read the robot’s response.");
-            } else if (value[0] != packet[12] || value[1] == 0) {
+            } else if (value[0] != packet[packet.length - 1] || value[1] == 0) {
                 handler.postDelayed(this::readStatus, 180);
             } else {
                 switch (value[1]) {
                     case 1: finish(null); break;
                     case 2: finish("Robot Bluetooth window expired. Hold both pads and retry."); break;
                     case 3: finish("Robot rejected the time or alarm date."); break;
-                    case 4: finish("Robot could not save the alarm."); break;
-                    case 6: finish("Robot could not set its clock."); break;
+                    case 4: finish(provisioningWifi ? "Pip could not save the Wi-Fi details." : "Robot could not save the alarm."); break;
+                    case 6: finish("Pip could not set its clock."); break;
                     default: finish("Robot is busy. Try again."); break;
                 }
             }
         });
     }
 
+    // Retry while the robot is still processing; stop after a bounded number of reads.
     private void readStatus() {
         if (closed) return;
         if (++statusAttempts > 7 || !connection.readCharacteristic(statusCharacteristic)) {
@@ -186,6 +231,7 @@ final class RobotLink {
         }
     }
 
+    // ===== 04. Close BLE resources safely =====
     private void stopScan() {
         if (scanning) {
             scanning = false;
@@ -193,6 +239,7 @@ final class RobotLink {
         }
     }
 
+    // Close every active BLE resource and cancel all scheduled callbacks.
     void cancel() {
         if (closed) return;
         closed = true;
@@ -205,6 +252,7 @@ final class RobotLink {
         }
     }
 
+    // Deliver one terminal result and make the connection cleanup idempotent.
     private void finish(String error) {
         if (closed) return;
         cancel();
